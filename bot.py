@@ -43,17 +43,26 @@ from config_store import ConfigStore
 from remote_client import (
     RemoteAgentError,
     RemoteExecHandle,
+    fetch_remote_process,
+    fetch_remote_processes,
     fetch_remote_status,
+    kill_remote_process,
     ping_agent,
     run_remote_command,
 )
 from servers_store import ServersStore
 from system_stats import (
+    ProcessInfo,
     ResourceSnapshot,
+    format_process_details,
     format_status,
     format_top_processes_block,
+    get_process,
+    list_processes,
     sample_resources,
+    terminate_process,
 )
+
 
 load_dotenv()
 
@@ -77,6 +86,8 @@ EXEC_TIMEOUT_SECONDS = float(os.getenv("EXEC_TIMEOUT_SECONDS", "300"))
 EXEC_MAX_OUTPUT = int(os.getenv("EXEC_MAX_OUTPUT", "3500"))
 EXEC_LIVE_UPDATE_SECONDS = float(os.getenv("EXEC_LIVE_UPDATE_SECONDS", "1.5"))
 EXEC_ENABLED = os.getenv("EXEC_ENABLED", "false").lower() in ("1", "true", "yes")
+PROCESS_PAGE_SIZE = 8
+PROCESS_FETCH_LIMIT = 40
 
 CB = "ohs"
 
@@ -299,6 +310,258 @@ async def _show_server_actions(update: Update, server_id: str) -> None:
         update,
         "\n".join(lines),
         reply_markup=_server_actions_keyboard(server_id, update),
+    )
+
+
+def _process_sort_key(sort_by: str) -> str:
+    return "ram" if sort_by in {"ram", "m", "mem"} else "cpu"
+
+
+def _truncate_btn(text: str, limit: int = 14) -> str:
+    text = text.replace("\n", " ").strip() or "?"
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
+def _process_usage_label(proc: ProcessInfo) -> str:
+    if proc.ram_mb >= 1024:
+        ram = f"{proc.ram_mb / 1024:.1f}G"
+    else:
+        ram = f"{proc.ram_mb:.0f}M"
+    return f"{proc.cpu_percent:.0f}%·{ram}"
+
+
+def _processes_keyboard(
+    server_id: str,
+    procs: list[ProcessInfo],
+    *,
+    sort_by: str,
+    page: int,
+    can_kill: bool,
+) -> InlineKeyboardMarkup:
+    sort_by = _process_sort_key(sort_by)
+    sort_token = "c" if sort_by == "cpu" else "m"
+    total = len(procs)
+    pages = max(1, (total + PROCESS_PAGE_SIZE - 1) // PROCESS_PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    start = page * PROCESS_PAGE_SIZE
+    page_procs = procs[start : start + PROCESS_PAGE_SIZE]
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                ("● ⚙️ CPU" if sort_by == "cpu" else "⚙️ CPU"),
+                callback_data=_cb("ps", "l", server_id, "c", "0"),
+            ),
+            InlineKeyboardButton(
+                ("● 💾 RAM" if sort_by == "ram" else "💾 RAM"),
+                callback_data=_cb("ps", "l", server_id, "m", "0"),
+            ),
+        ]
+    ]
+    for proc in page_procs:
+        name_btn = InlineKeyboardButton(
+            f"📌 {_truncate_btn(proc.name, 12)}",
+            callback_data=_cb("ps", "d", server_id, str(proc.pid)),
+        )
+        usage_btn = InlineKeyboardButton(
+            f"📊 {_truncate_btn(_process_usage_label(proc), 12)}",
+            callback_data=_cb("ps", "d", server_id, str(proc.pid)),
+        )
+        if can_kill:
+            rows.append(
+                [
+                    name_btn,
+                    usage_btn,
+                    InlineKeyboardButton(
+                        "🗑",
+                        callback_data=_cb("ps", "k", server_id, str(proc.pid)),
+                    ),
+                ]
+            )
+        else:
+            rows.append([name_btn, usage_btn])
+
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(
+            InlineKeyboardButton(
+                "◀️ Prev",
+                callback_data=_cb("ps", "l", server_id, sort_token, str(page - 1)),
+            )
+        )
+    nav.append(
+        InlineKeyboardButton(
+            f"📄 {page + 1}/{pages}",
+            callback_data=_cb("ps", "l", server_id, sort_token, str(page)),
+        )
+    )
+    if page < pages - 1:
+        nav.append(
+            InlineKeyboardButton(
+                "Next ▶️",
+                callback_data=_cb("ps", "l", server_id, sort_token, str(page + 1)),
+            )
+        )
+    rows.append(nav)
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "🔄 Refresh",
+                callback_data=_cb("ps", "l", server_id, sort_token, str(page)),
+            ),
+            InlineKeyboardButton("◀️ Back", callback_data=_cb("pick", server_id)),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+async def _fetch_processes(server_id: str, sort_by: str) -> list[ProcessInfo]:
+    sort_by = _process_sort_key(sort_by)
+    if server_id == LOCAL_SERVER_ID:
+        return await asyncio.to_thread(
+            list_processes, limit=PROCESS_FETCH_LIMIT, sort_by=sort_by
+        )
+    entry = servers.get(server_id)
+    if entry is None:
+        raise RemoteAgentError("Server not found")
+    url = entry.get("url", "").strip()
+    if not url:
+        raise RemoteAgentError(f"{entry['name']} has no URL")
+    return await fetch_remote_processes(
+        url, entry["token"], sort_by=sort_by, limit=PROCESS_FETCH_LIMIT
+    )
+
+
+async def _fetch_process(server_id: str, pid: int) -> ProcessInfo:
+    if server_id == LOCAL_SERVER_ID:
+        return await asyncio.to_thread(get_process, pid)
+    entry = servers.get(server_id)
+    if entry is None:
+        raise RemoteAgentError("Server not found")
+    url = entry.get("url", "").strip()
+    if not url:
+        raise RemoteAgentError(f"{entry['name']} has no URL")
+    return await fetch_remote_process(url, entry["token"], pid)
+
+
+async def _kill_process_on_server(
+    server_id: str, pid: int, *, force: bool = False
+) -> None:
+    if server_id == LOCAL_SERVER_ID:
+        await asyncio.to_thread(terminate_process, pid, force=force)
+        return
+    entry = servers.get(server_id)
+    if entry is None:
+        raise RemoteAgentError("Server not found")
+    url = entry.get("url", "").strip()
+    if not url:
+        raise RemoteAgentError(f"{entry['name']} has no URL")
+    await kill_remote_process(url, entry["token"], pid, force=force)
+
+
+async def _show_processes(
+    update: Update,
+    server_id: str,
+    *,
+    sort_by: str = "cpu",
+    page: int = 0,
+) -> None:
+    if not _authorized(update):
+        await _deny(update)
+        return
+    sort_by = _process_sort_key(sort_by)
+    label = _server_label(server_id)
+    try:
+        procs = await _fetch_processes(server_id, sort_by)
+    except RemoteAgentError as exc:
+        await _send_or_edit(
+            update,
+            f"Could not list processes on {label}: {exc}",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("◀️ Back", callback_data=_cb("pick", server_id))]]
+            ),
+        )
+        return
+    except Exception as exc:
+        await _send_or_edit(
+            update,
+            f"Could not list processes on {label}: {exc}",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("◀️ Back", callback_data=_cb("pick", server_id))]]
+            ),
+        )
+        return
+
+    sort_label = "⚙️ CPU" if sort_by == "cpu" else "💾 RAM"
+    can_kill = _is_admin(update)
+    pages = max(1, (len(procs) + PROCESS_PAGE_SIZE - 1) // PROCESS_PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    lines = [
+        f"🧬 Processes — {label}",
+        f"Filter: {sort_label} · {len(procs)} processes · page {page + 1}/{pages}",
+        "",
+        "📌 Name · 📊 Usage · 🗑 Kill",
+    ]
+    if not can_kill:
+        lines.append("(Terminate is admin-only)")
+    await _send_or_edit(
+        update,
+        "\n".join(lines),
+        reply_markup=_processes_keyboard(
+            server_id,
+            procs,
+            sort_by=sort_by,
+            page=page,
+            can_kill=can_kill,
+        ),
+    )
+
+
+async def _show_process_details(update: Update, server_id: str, pid: int) -> None:
+    if not _authorized(update):
+        await _deny(update)
+        return
+    label = _server_label(server_id)
+    try:
+        info = await _fetch_process(server_id, pid)
+    except Exception as exc:
+        if update.callback_query:
+            await update.callback_query.answer(str(exc)[:180], show_alert=True)
+        return
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if _is_admin(update):
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "🗑 Terminate",
+                    callback_data=_cb("ps", "k", server_id, str(pid)),
+                ),
+                InlineKeyboardButton(
+                    "☠️ Force kill",
+                    callback_data=_cb("ps", "kf", server_id, str(pid)),
+                ),
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "🔄 Refresh",
+                callback_data=_cb("ps", "d", server_id, str(pid)),
+            ),
+            InlineKeyboardButton(
+                "◀️ Processes",
+                callback_data=_cb("ps", "l", server_id, "c", "0"),
+            ),
+        ]
+    )
+    await _send_or_edit(
+        update,
+        format_process_details(info, label=label),
+        reply_markup=InlineKeyboardMarkup(rows),
     )
 
 
@@ -897,6 +1160,11 @@ def _server_actions_keyboard(server_id: str, update: Update) -> InlineKeyboardMa
         [
             InlineKeyboardButton(
                 "📊 Status", callback_data=_cb("status", server_id)
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "🧬 Processes", callback_data=_cb("ps", "l", server_id, "c", "0")
             )
         ],
     ]
@@ -2270,6 +2538,56 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if action == "settings":
         await _show_settings(update)
+        return
+
+    if action == "ps":
+        if not _authorized(update):
+            await query.answer("Unauthorized", show_alert=True)
+            return
+        if len(parts) < 3:
+            return
+        sub = parts[1]
+        server_id = parts[2]
+        if sub == "l":
+            sort_by = parts[3] if len(parts) > 3 else "c"
+            try:
+                page = int(parts[4]) if len(parts) > 4 else 0
+            except ValueError:
+                page = 0
+            await _show_processes(update, server_id, sort_by=sort_by, page=page)
+            return
+        if sub == "d" and len(parts) > 3:
+            try:
+                pid = int(parts[3])
+            except ValueError:
+                await query.answer("Bad PID", show_alert=True)
+                return
+            await _show_process_details(update, server_id, pid)
+            return
+        if sub in {"k", "kf"} and len(parts) > 3:
+            if not _is_admin(update):
+                await query.answer("Admin only", show_alert=True)
+                return
+            try:
+                pid = int(parts[3])
+            except ValueError:
+                await query.answer("Bad PID", show_alert=True)
+                return
+            force = sub == "kf"
+            try:
+                await _kill_process_on_server(server_id, pid, force=force)
+                await query.answer(
+                    f"{'Force-killed' if force else 'Terminated'} PID {pid}"
+                )
+            except Exception as exc:
+                # Soft kill failed — open details so user can Force kill.
+                msg = str(exc)[:160]
+                await query.answer(msg, show_alert=True)
+                if not force:
+                    await _show_process_details(update, server_id, pid)
+                return
+            await _show_processes(update, server_id, sort_by="cpu", page=0)
+            return
         return
 
     if action == "exec":

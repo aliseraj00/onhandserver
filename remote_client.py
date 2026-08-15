@@ -4,7 +4,12 @@ from collections.abc import Awaitable, Callable
 import httpx
 
 from command_runner import CommandCancel, CommandResult
-from system_stats import ResourceSnapshot, snapshot_from_dict
+from system_stats import (
+    ProcessInfo,
+    ResourceSnapshot,
+    process_info_from_dict,
+    snapshot_from_dict,
+)
 
 OutputCallback = Callable[[str, str], Awaitable[None] | None]
 
@@ -225,3 +230,86 @@ async def _consume_ndjson_stream(
     if result is None:
         raise RemoteAgentError("Agent closed stream without a done event")
     return result
+
+
+async def fetch_remote_processes(
+    url: str,
+    token: str,
+    *,
+    sort_by: str = "cpu",
+    limit: int = 12,
+    timeout: float = 15.0,
+) -> list[ProcessInfo]:
+    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.get(
+                f"{url.rstrip('/')}/processes",
+                headers=headers,
+                params={"sort": sort_by, "limit": limit},
+            )
+            response.raise_for_status()
+            data = response.json()
+    except httpx.HTTPError as exc:
+        raise RemoteAgentError(str(exc)) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("processes"), list):
+        raise RemoteAgentError("Invalid processes response from agent")
+    try:
+        return [process_info_from_dict(p) for p in data["processes"]]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RemoteAgentError("Agent returned malformed process data") from exc
+
+
+async def fetch_remote_process(
+    url: str,
+    token: str,
+    pid: int,
+    *,
+    timeout: float = 10.0,
+) -> ProcessInfo:
+    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.get(
+                f"{url.rstrip('/')}/process",
+                headers=headers,
+                params={"pid": pid},
+            )
+            response.raise_for_status()
+            data = response.json()
+    except httpx.HTTPError as exc:
+        raise RemoteAgentError(str(exc)) from exc
+    if not isinstance(data, dict):
+        raise RemoteAgentError("Invalid process response from agent")
+    try:
+        return process_info_from_dict(data)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RemoteAgentError("Agent returned malformed process data") from exc
+
+
+async def kill_remote_process(
+    url: str,
+    token: str,
+    pid: int,
+    *,
+    force: bool = False,
+    timeout: float = 10.0,
+) -> None:
+    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(
+                f"{url.rstrip('/')}/process/kill",
+                headers=headers,
+                json={"pid": pid, "force": force},
+            )
+            if response.status_code >= 400:
+                try:
+                    detail = response.json().get("error", response.text)
+                except Exception:
+                    detail = response.text or response.reason_phrase
+                raise RemoteAgentError(str(detail))
+    except RemoteAgentError:
+        raise
+    except httpx.HTTPError as exc:
+        raise RemoteAgentError(str(exc)) from exc

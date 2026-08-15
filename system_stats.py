@@ -1,5 +1,6 @@
 import os
 import platform
+import signal
 import socket
 import time
 from dataclasses import dataclass
@@ -12,6 +13,18 @@ class ProcessUsage:
     name: str
     pid: int
     value: float
+
+
+@dataclass
+class ProcessInfo:
+    pid: int
+    name: str
+    cpu_percent: float
+    ram_mb: float
+    username: str = "?"
+    status: str = "?"
+    cmdline: str = ""
+    create_time: float = 0.0
 
 
 @dataclass
@@ -251,3 +264,211 @@ def format_top_processes_block(
         return "\n".join(lines)
 
     return ""
+
+
+def list_processes(
+    *,
+    limit: int = 12,
+    sort_by: str = "cpu",
+    cpu_interval: float = 0.2,
+) -> list[ProcessInfo]:
+    """Return top processes by CPU or RAM. Fast sample via short cpu_interval."""
+    attrs = ["pid", "name", "memory_info"]
+    tracked: list[psutil.Process] = []
+    for proc in psutil.process_iter(attrs):
+        try:
+            if proc.info["pid"] == 0:
+                continue
+            name = (proc.info.get("name") or "").lower()
+            if name in _SKIP_CPU_NAMES:
+                continue
+            proc.cpu_percent(None)
+            tracked.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            pass
+
+    if cpu_interval > 0:
+        time.sleep(cpu_interval)
+
+    rows: list[ProcessInfo] = []
+    for proc in tracked:
+        try:
+            with proc.oneshot():
+                name = proc.name() or f"pid-{proc.pid}"
+                mem = proc.memory_info()
+                cmdline_list = proc.cmdline() or []
+                cmdline = " ".join(cmdline_list)
+                if len(cmdline) > 240:
+                    cmdline = cmdline[:237] + "..."
+                try:
+                    username = proc.username()
+                except (psutil.AccessDenied, KeyError):
+                    username = "?"
+                rows.append(
+                    ProcessInfo(
+                        pid=proc.pid,
+                        name=name,
+                        cpu_percent=float(proc.cpu_percent(None) or 0.0),
+                        ram_mb=mem.rss / (1024 * 1024),
+                        username=username,
+                        status=proc.status(),
+                        cmdline=cmdline,
+                        create_time=float(proc.create_time() or 0.0),
+                    )
+                )
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            pass
+
+    key = (lambda p: p.cpu_percent) if sort_by == "cpu" else (lambda p: p.ram_mb)
+    rows.sort(key=key, reverse=True)
+    return rows[: max(1, limit)]
+
+
+def get_process(pid: int) -> ProcessInfo:
+    proc = psutil.Process(pid)
+    proc.cpu_percent(None)
+    time.sleep(0.15)
+    with proc.oneshot():
+        mem = proc.memory_info()
+        cmdline_list = proc.cmdline() or []
+        cmdline = " ".join(cmdline_list)
+        if len(cmdline) > 500:
+            cmdline = cmdline[:497] + "..."
+        try:
+            username = proc.username()
+        except (psutil.AccessDenied, KeyError):
+            username = "?"
+        return ProcessInfo(
+            pid=proc.pid,
+            name=proc.name() or f"pid-{proc.pid}",
+            cpu_percent=float(proc.cpu_percent(None) or 0.0),
+            ram_mb=mem.rss / (1024 * 1024),
+            username=username,
+            status=proc.status(),
+            cmdline=cmdline,
+            create_time=float(proc.create_time() or 0.0),
+        )
+
+
+def terminate_process(pid: int, *, force: bool = False) -> None:
+    """Stop a process. Soft = SIGTERM then SIGKILL; force = SIGKILL (+ children)."""
+    if pid <= 1:
+        raise ValueError("Refusing to kill system process")
+    if pid == os.getpid():
+        raise ValueError("Refusing to kill this service process")
+    try:
+        proc = psutil.Process(pid)
+    except psutil.NoSuchProcess as exc:
+        raise ValueError(f"PID {pid} is not running") from exc
+
+    try:
+        children = proc.children(recursive=True)
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        children = []
+
+    def _sig(target: psutil.Process, hard: bool) -> None:
+        try:
+            if hard:
+                target.kill()
+            else:
+                target.terminate()
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.AccessDenied as exc:
+            raise ValueError(
+                f"Permission denied for PID {target.pid} "
+                f"({target.name() if target.is_running() else '?'})"
+            ) from exc
+
+    # Children first, then parent.
+    for child in reversed(children):
+        _sig(child, force)
+    _sig(proc, force)
+
+    if force:
+        try:
+            proc.wait(timeout=1.0)
+        except (psutil.NoSuchProcess, psutil.TimeoutExpired):
+            pass
+        if proc.is_running():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError as exc:
+                raise ValueError(f"Permission denied killing PID {pid}") from exc
+        if proc.is_running():
+            raise ValueError(f"PID {pid} refused to die (protected process?)")
+        return
+
+    try:
+        proc.wait(timeout=1.5)
+    except psutil.TimeoutExpired:
+        for child in reversed(children):
+            try:
+                if child.is_running():
+                    child.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except psutil.NoSuchProcess:
+            return
+        except psutil.AccessDenied as exc:
+            raise ValueError(f"Permission denied force-killing PID {pid}") from exc
+        except psutil.TimeoutExpired:
+            pass
+    if proc.is_running():
+        raise ValueError(
+            f"PID {pid} still running — try Force kill"
+        )
+
+
+def process_info_to_dict(info: ProcessInfo) -> dict:
+    return {
+        "pid": info.pid,
+        "name": info.name,
+        "cpu_percent": info.cpu_percent,
+        "ram_mb": info.ram_mb,
+        "username": info.username,
+        "status": info.status,
+        "cmdline": info.cmdline,
+        "create_time": info.create_time,
+    }
+
+
+def process_info_from_dict(data: dict) -> ProcessInfo:
+    return ProcessInfo(
+        pid=int(data["pid"]),
+        name=str(data.get("name", "?")),
+        cpu_percent=float(data.get("cpu_percent", 0)),
+        ram_mb=float(data.get("ram_mb", 0)),
+        username=str(data.get("username", "?")),
+        status=str(data.get("status", "?")),
+        cmdline=str(data.get("cmdline", "")),
+        create_time=float(data.get("create_time", 0)),
+    )
+
+
+def format_process_details(info: ProcessInfo, *, label: str) -> str:
+    age = ""
+    if info.create_time:
+        age = _format_uptime(time.time() - info.create_time)
+    lines = [
+        f"🖥 {label}",
+        f"Process: {info.name}",
+        f"PID: {info.pid}",
+        f"User: {info.username}",
+        f"Status: {info.status}",
+        f"CPU: {info.cpu_percent:.1f}%",
+        f"RAM: {info.ram_mb:.0f} MB",
+    ]
+    if age:
+        lines.append(f"Age: {age}")
+    if info.cmdline:
+        lines.extend(["", "Command:", info.cmdline])
+    text = "\n".join(lines)
+    if len(text) > 4096:
+        return text[:4050] + "\n..."
+    return text

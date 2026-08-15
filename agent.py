@@ -2,12 +2,19 @@ import json
 import logging
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from dotenv import load_dotenv
 
 from command_runner import CommandCancel, run_command
-from system_stats import sample_resources, snapshot_to_dict
+from system_stats import (
+    get_process,
+    list_processes,
+    process_info_to_dict,
+    sample_resources,
+    snapshot_to_dict,
+    terminate_process,
+)
 
 load_dotenv()
 
@@ -29,7 +36,6 @@ EXEC_ENABLED = os.getenv("EXEC_ENABLED", "false").lower() in ("1", "true", "yes"
 class AgentHandler(BaseHTTPRequestHandler):
     server_version = "OnHandServerAgent/1.0"
     protocol_version = "HTTP/1.1"
-    # Long-running shell commands stream for up to EXEC_TIMEOUT_SECONDS.
     timeout = max(EXEC_TIMEOUT_SECONDS + 30.0, 330.0)
 
     def log_message(self, format: str, *args) -> None:
@@ -83,7 +89,10 @@ class AgentHandler(BaseHTTPRequestHandler):
         return data
 
     def do_GET(self) -> None:
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+
         if path == "/health":
             if not self._authorized():
                 self._reject_unauthorized()
@@ -103,10 +112,70 @@ class AgentHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"error": str(exc)})
             return
 
+        if path == "/processes":
+            if not self._authorized():
+                self._reject_unauthorized()
+                return
+            sort_by = (query.get("sort", ["cpu"])[0] or "cpu").lower()
+            if sort_by not in {"cpu", "ram"}:
+                sort_by = "cpu"
+            try:
+                limit = int(query.get("limit", ["12"])[0])
+            except ValueError:
+                limit = 12
+            try:
+                procs = list_processes(limit=limit, sort_by=sort_by)
+                self._send_json(
+                    200,
+                    {
+                        "sort": sort_by,
+                        "processes": [process_info_to_dict(p) for p in procs],
+                    },
+                )
+            except Exception as exc:
+                logger.exception("Failed to list processes")
+                self._send_json(500, {"error": str(exc)})
+            return
+
+        if path == "/process":
+            if not self._authorized():
+                self._reject_unauthorized()
+                return
+            try:
+                pid = int(query.get("pid", [""])[0])
+            except ValueError:
+                self._send_json(400, {"error": "invalid pid"})
+                return
+            try:
+                info = get_process(pid)
+                self._send_json(200, process_info_to_dict(info))
+            except Exception as exc:
+                self._send_json(404, {"error": str(exc)})
+            return
+
         self._send_json(404, {"error": "not found"})
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+
+        if path == "/process/kill":
+            if not self._authorized():
+                self._reject_unauthorized()
+                return
+            try:
+                payload = self._read_json_body()
+                pid = int(payload.get("pid"))
+                force = bool(payload.get("force", False))
+            except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            try:
+                terminate_process(pid, force=force)
+                self._send_json(200, {"ok": True, "pid": pid})
+            except Exception as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
+
         if path != "/exec":
             self._send_json(404, {"error": "not found"})
             return
@@ -139,7 +208,6 @@ class AgentHandler(BaseHTTPRequestHandler):
             try:
                 self._write_ndjson({"event": "out", "stream": stream, "text": text})
             except OSError:
-                # Client disconnected (Stop) — treat like Ctrl+C.
                 cancel.interrupt()
                 raise
 

@@ -118,7 +118,12 @@ Alerts are sent to admin and allowed-user chats when a threshold is exceeded.
 2. **Run now**, or set an interval and **Start schedule**.
 3. **Linux logs** — pick common log files and upload a zip (Telegram size limit applies).
 
-### Run a shell command (admin)
+### Processes
+
+1. **Servers** → pick a server → **Processes**
+2. Each row: **📌 name** · **📊 usage** · **🗑** (admin) — tap name/usage for details
+3. **⚙️ CPU / 💾 RAM** filters, **◀️ Prev / Next ▶️** pages, **🔄 Refresh**
+4. On details: **Terminate** (SIGTERM→SIGKILL) or **Force kill** for stubborn processes
 
 Only if `EXEC_ENABLED=true` on the target (bot host and/or agent).
 
